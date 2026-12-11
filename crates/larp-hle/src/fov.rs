@@ -10,7 +10,7 @@
 //! nothing compounds. Cutscenes and cinematic cameras are left alone.
 //!
 //! A value chosen is the horizontal field of view at 16:9 that the title's
-//! normal view ([`TITLE_VERTICAL`]) becomes; other views are widened by the
+//! normal view in that camera ([`base_of`]) becomes; other views are widened by the
 //! same factor on the tangent of the half angle, less the more the title
 //! has zoomed in (none from [`ZOOM_VERTICAL`] down, a weapon's scope). A
 //! choice never narrows the title's view.
@@ -35,9 +35,11 @@ const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
 const FRAME_FOV: usize = 0x50;
 
 /// The title's normal gameplay field of view, vertical degrees: third person
-/// on foot (49.6 read in play). First person reads about 54 on foot and 43 in
-/// a vehicle, so a value chosen comes out wider or narrower there.
+/// on foot (49.6 read in play).
 const TITLE_VERTICAL: f32 = 50.0;
+/// The title's first-person views, vertical degrees, measured in play.
+const FP_FOOT_VERTICAL: f32 = 54.0;
+const FP_VEHICLE_VERTICAL: f32 = 43.0;
 /// At and below this the title is zoomed in: not widened.
 const ZOOM_VERTICAL: f32 = 20.0;
 /// No view is made wider than this, vertical degrees.
@@ -62,22 +64,31 @@ pub fn set(view: FovView, horizontal: Option<f32>) {
     CHOSEN[slot(view)].store(horizontal.map_or(0, f32::to_bits), Ordering::Release);
 }
 
-/// The factor on the tangent of the half angle that makes the title's
-/// normal view `horizontal` degrees wide at 16:9; at least 1.
-fn factor_of(horizontal: f32) -> f32 {
+/// Returns the title's normal vertical field of view in `view`.
+fn base_of(view: FovView) -> f32 {
+    match view {
+        FovView::FirstOnFoot => FP_FOOT_VERTICAL,
+        FovView::FirstVehicle => FP_VEHICLE_VERTICAL,
+        FovView::ThirdOnFoot | FovView::ThirdVehicle => TITLE_VERTICAL,
+    }
+}
+
+/// The factor on the tangent of the half angle that makes the `base`
+/// vertical view `horizontal` degrees wide at 16:9; at least 1.
+fn factor_of(horizontal: f32, base: f32) -> f32 {
     if horizontal <= 0.0 {
         return 1.0;
     }
     let wanted = (horizontal.to_radians() / 2.0).tan() * 9.0 / 16.0;
-    (wanted / (TITLE_VERTICAL.to_radians() / 2.0).tan()).max(1.0)
+    (wanted / (base.to_radians() / 2.0).tan()).max(1.0)
 }
 
-/// The title's vertical `fov` widened by `factor`.
-fn widened(fov: f32, factor: f32) -> f32 {
+/// The title's vertical `fov` widened by `factor`, fully from `base` up.
+fn widened(fov: f32, base: f32, factor: f32) -> f32 {
     if factor <= 1.0 || !(1.0..WIDEST_VERTICAL).contains(&fov) {
         return fov;
     }
-    let weight = ((fov - ZOOM_VERTICAL) / (TITLE_VERTICAL - ZOOM_VERTICAL)).clamp(0.0, 1.0);
+    let weight = ((fov - ZOOM_VERTICAL) / (base - ZOOM_VERTICAL)).clamp(0.0, 1.0);
     if weight == 0.0 {
         return fov;
     }
@@ -134,11 +145,12 @@ fn current_view(held: Option<FovView>) -> Option<FovView> {
 fn adjusted(fov: f32) -> f32 {
     let mut eased = EASED.lock().unwrap_or_else(PoisonError::into_inner);
     let view = current_view(eased.view);
-    let wanted = view.map_or(1.0, |v| factor_of(f32::from_bits(CHOSEN[slot(v)].load(Ordering::Acquire))));
+    let base = view.map_or(TITLE_VERTICAL, base_of);
+    let wanted = view.map_or(1.0, |v| factor_of(f32::from_bits(CHOSEN[slot(v)].load(Ordering::Acquire)), base));
     let now = Instant::now();
     let seconds = eased.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
     let factor = eased.step(view, wanted, seconds);
-    widened(fov, factor)
+    widened(fov, base, factor)
 }
 
 /// Before the viewport is made: the camera frame's field of view widened.
@@ -190,26 +202,29 @@ mod tests {
 
     #[test]
     fn the_titles_normal_view_becomes_the_width_chosen() {
-        for chosen in [80.0, 100.0, 120.0] {
-            let made = widened(TITLE_VERTICAL, factor_of(chosen));
-            assert!((horizontal_at_16_by_9(made) - chosen).abs() < 0.01, "{chosen}: {made}");
+        for view in [FovView::ThirdOnFoot, FovView::FirstOnFoot, FovView::FirstVehicle] {
+            let base = base_of(view);
+            for chosen in [100.0, 110.0, 120.0] {
+                let made = widened(base, base, factor_of(chosen, base));
+                assert!((horizontal_at_16_by_9(made) - chosen).abs() < 0.01, "{view:?} {chosen}: {made}");
+            }
         }
     }
 
     #[test]
     fn the_titles_view_is_untouched_by_default_and_never_narrowed() {
-        assert_eq!(widened(TITLE_VERTICAL, factor_of(0.0)), TITLE_VERTICAL);
-        assert_eq!(widened(TITLE_VERTICAL, factor_of(60.0)), TITLE_VERTICAL);
+        assert_eq!(widened(TITLE_VERTICAL, TITLE_VERTICAL, factor_of(0.0, TITLE_VERTICAL)), TITLE_VERTICAL);
+        assert_eq!(widened(TITLE_VERTICAL, TITLE_VERTICAL, factor_of(60.0, TITLE_VERTICAL)), TITLE_VERTICAL);
     }
 
     #[test]
     fn a_zoomed_view_is_widened_less_and_a_scope_not_at_all() {
-        let factor = factor_of(120.0);
-        assert_eq!(widened(ZOOM_VERTICAL, factor), ZOOM_VERTICAL);
-        assert_eq!(widened(8.0, factor), 8.0);
-        let aiming = widened(35.0, factor);
-        assert!(aiming > 35.0 && aiming < widened(TITLE_VERTICAL, factor), "{aiming}");
-        assert!(widened(100.0, factor) <= WIDEST_VERTICAL);
+        let factor = factor_of(120.0, TITLE_VERTICAL);
+        assert_eq!(widened(ZOOM_VERTICAL, TITLE_VERTICAL, factor), ZOOM_VERTICAL);
+        assert_eq!(widened(8.0, TITLE_VERTICAL, factor), 8.0);
+        let aiming = widened(35.0, TITLE_VERTICAL, factor);
+        assert!(aiming > 35.0 && aiming < widened(TITLE_VERTICAL, TITLE_VERTICAL, factor), "{aiming}");
+        assert!(widened(100.0, TITLE_VERTICAL, factor) <= WIDEST_VERTICAL);
     }
 
     #[test]
