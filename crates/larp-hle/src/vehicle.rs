@@ -80,6 +80,9 @@ const PED_COMP_WEAPON: usize = 0x4b;
 const PED_WEAPON_HASH_OFF: u64 = 0x1714;
 const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
+/// Set in the same flags from the start of getting into a vehicle until
+/// seated, and from the start of getting out until clear of it.
+const PED_CHANGING_SEAT_BIT: u32 = 0x0010_0000;
 /// The ped pool, and the entity pools' ped entry.
 const PED_POOL: usize = 0x0abb_6918;
 const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
@@ -379,6 +382,26 @@ pub unsafe fn know_image(base: usize) {
 pub fn playing() -> bool {
     let base = BASE.load(Ordering::Acquire);
     base != 0 && in_play(base)
+}
+
+/// Whether the local player is getting into or out of a vehicle; `false`
+/// out of play or before [`know_image`].
+pub fn changing_seat() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return false;
+    }
+    // SAFETY: the 1.0.2.1 image's local player, checked a ped, then its
+    // vehicle component, as in `vehicle_ped_is_in`.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return false;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        ped_comp(base, ped_handle, PED_COMP_VEHICLE)
+            .is_some_and(|comp| ((comp + 0x10) as *const u32).read_unaligned() & PED_CHANGING_SEAT_BIT != 0)
+    }
 }
 
 /// Where the local player sits: none on foot, out of play, or when neither

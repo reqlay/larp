@@ -79,21 +79,31 @@ fn chosen(view: FovView) -> f32 {
     f32::from_bits(CHOSEN[slot(view)].load(Ordering::Acquire))
 }
 
-/// Returns the factor wanted in `view` for the title's vertical `fov`.
-///
-/// Entering or leaving a vehicle in first person, the title blends between
-/// the two first-person views while the seat still reads as taken, so the
-/// factor follows that blend from the vehicle's choice to the on-foot one.
-fn wanted_factor(view: FovView, fov: f32) -> f32 {
-    let base = base_of(view);
-    let own = factor_of(chosen(view), base);
-    if view != FovView::FirstVehicle || fov <= FP_VEHICLE_VERTICAL {
+/// Returns the factor wanted in `view` for the title's vertical `fov`;
+/// `changing_seat` while the player gets into or out of a vehicle.
+fn wanted_factor(view: FovView, fov: f32, changing_seat: bool) -> f32 {
+    let own = factor_of(chosen(view), base_of(view));
+    if view != FovView::FirstVehicle || !changing_seat {
         return own;
     }
     let foot = factor_of(chosen(FovView::FirstOnFoot), FP_FOOT_VERTICAL);
+    seat_change_factor(fov, own, foot)
+}
+
+/// Returns the factor that carries the vehicle's choice to the on-foot one
+/// as the title moves from its first-person vehicle view to its on-foot
+/// view, or back; the width made moves evenly between the two choices.
+fn seat_change_factor(fov: f32, vehicle: f32, foot: f32) -> f32 {
     let tan = |v: f32| (v.to_radians() / 2.0).tan();
-    let part = ((tan(fov) - tan(base)) / (tan(FP_FOOT_VERTICAL) - tan(base))).clamp(0.0, 1.0);
-    own + (foot - own) * part
+    let (from, to) = (tan(FP_VEHICLE_VERTICAL), tan(FP_FOOT_VERTICAL));
+    let part = (tan(fov) - from) / (to - from);
+    if part <= 0.0 {
+        return vehicle;
+    }
+    if part >= 1.0 {
+        return foot;
+    }
+    (vehicle * from + (foot * to - vehicle * from) * part) / tan(fov)
 }
 
 /// The factor on the tangent of the half angle that makes the `base`
@@ -138,11 +148,12 @@ struct Eased {
 
 impl Eased {
     /// The factor for this tick: eased from one view to another, at once
-    /// into and out of a camera that is not ours (a cut).
-    fn step(&mut self, view: Option<FovView>, wanted: f32, seconds: f32) -> f32 {
+    /// into and out of a camera that is not ours (a cut) and while `follow`
+    /// (the title's own blend moves it).
+    fn step(&mut self, view: Option<FovView>, wanted: f32, seconds: f32, follow: bool) -> f32 {
         let cut = self.view.is_none() || view.is_none();
         self.view = view;
-        let part = if cut { 1.0 } else { 1.0 - (-seconds / EASE_SECONDS).exp() };
+        let part = if cut || follow { 1.0 } else { 1.0 - (-seconds / EASE_SECONDS).exp() };
         self.factor += (wanted - self.factor) * part;
         if (self.factor - wanted).abs() < 0.001 {
             self.factor = wanted;
@@ -169,10 +180,11 @@ fn adjusted(fov: f32) -> f32 {
     let mut eased = EASED.lock().unwrap_or_else(PoisonError::into_inner);
     let view = current_view(eased.view);
     let base = view.map_or(TITLE_VERTICAL, base_of);
-    let wanted = view.map_or(1.0, |v| wanted_factor(v, fov));
+    let changing_seat = view == Some(FovView::FirstVehicle) && vehicle::changing_seat();
+    let wanted = view.map_or(1.0, |v| wanted_factor(v, fov, changing_seat));
     let now = Instant::now();
     let seconds = eased.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
-    let factor = eased.step(view, wanted, seconds);
+    let factor = eased.step(view, wanted, seconds, changing_seat);
     widened(fov, base, factor)
 }
 
@@ -234,22 +246,50 @@ mod tests {
         }
     }
 
+    // The one test that sets the chosen widths, which are process-wide.
     #[test]
-    fn leaving_a_vehicle_in_first_person_blends_without_overshoot() {
+    fn the_first_person_vehicle_view_blends_only_while_changing_seat() {
         set(FovView::FirstVehicle, Some(120.0));
         set(FovView::FirstOnFoot, Some(105.0));
-        let in_vehicle = |raw: f32| widened(raw, FP_VEHICLE_VERTICAL, wanted_factor(FovView::FirstVehicle, raw));
-        let on_foot = widened(FP_FOOT_VERTICAL, FP_FOOT_VERTICAL, wanted_factor(FovView::FirstOnFoot, FP_FOOT_VERTICAL));
-        assert!((horizontal_at_16_by_9(in_vehicle(FP_VEHICLE_VERTICAL)) - 120.0).abs() < 0.01);
-        assert!((in_vehicle(FP_FOOT_VERTICAL) - on_foot).abs() < 0.01);
-        let mut prev = in_vehicle(FP_VEHICLE_VERTICAL);
+        let made = |raw: f32, changing: bool| {
+            let vertical = widened(raw, FP_VEHICLE_VERTICAL, wanted_factor(FovView::FirstVehicle, raw, changing));
+            horizontal_at_16_by_9(vertical)
+        };
+
+        let seated = factor_of(120.0, FP_VEHICLE_VERTICAL);
+        assert!((made(FP_VEHICLE_VERTICAL, false) - 120.0).abs() < 0.01);
+        let mut prev = made(FP_VEHICLE_VERTICAL, false);
+        for raw in [45.0, 48.0, 51.0] {
+            assert_eq!(wanted_factor(FovView::FirstVehicle, raw, false), seated, "{raw}");
+            let width = made(raw, false);
+            assert!(width > prev, "{raw}: {width}");
+            prev = width;
+        }
+
+        assert!((made(FP_VEHICLE_VERTICAL, true) - 120.0).abs() < 0.01);
+        assert!((made(FP_FOOT_VERTICAL, true) - 105.0).abs() < 0.01);
+        let mut prev = made(FP_VEHICLE_VERTICAL, true);
         for step in 1..=22 {
-            let made = in_vehicle(FP_VEHICLE_VERTICAL + step as f32 * 0.5);
-            assert!(made <= prev.max(on_foot) + 1e-3, "{step}: {made}");
-            prev = made;
+            let width = made(FP_VEHICLE_VERTICAL + step as f32 * 0.5, true);
+            assert!(width <= prev + 1e-3 && width >= 105.0 - 0.01, "{step}: {width}");
+            prev = width;
+        }
+
+        set(FovView::FirstOnFoot, Some(120.0));
+        for step in 0..=22 {
+            let width = made(FP_VEHICLE_VERTICAL + step as f32 * 0.5, true);
+            assert!((width - 120.0).abs() < 0.01, "{step}: {width}");
         }
         set(FovView::FirstVehicle, None);
         set(FovView::FirstOnFoot, None);
+    }
+
+    #[test]
+    fn the_titles_blend_is_kept_when_neither_first_person_row_is_set() {
+        for step in 0..=22 {
+            let raw = FP_VEHICLE_VERTICAL + step as f32 * 0.5;
+            assert!((seat_change_factor(raw, 1.0, 1.0) - 1.0).abs() < 1e-5, "{raw}");
+        }
     }
 
     #[test]
@@ -271,10 +311,12 @@ mod tests {
     #[test]
     fn the_factor_eases_between_views_and_cuts_to_a_cutscene() {
         let mut eased = Eased { view: None, factor: 1.0, at: None };
-        assert_eq!(eased.step(Some(FovView::ThirdOnFoot), 1.5, 0.0), 1.5);
-        let next = eased.step(Some(FovView::ThirdVehicle), 2.0, 0.016);
+        assert_eq!(eased.step(Some(FovView::ThirdOnFoot), 1.5, 0.0, false), 1.5);
+        let next = eased.step(Some(FovView::ThirdVehicle), 2.0, 0.016, false);
         assert!(next > 1.5 && next < 2.0, "{next}");
-        assert_eq!(eased.step(None, 1.0, 0.016), 1.0);
+        assert_eq!(eased.step(None, 1.0, 0.016, false), 1.0);
+        eased.step(Some(FovView::FirstOnFoot), 1.5, 0.016, false);
+        assert_eq!(eased.step(Some(FovView::FirstVehicle), 2.0, 0.016, true), 2.0);
     }
 
     #[test]
