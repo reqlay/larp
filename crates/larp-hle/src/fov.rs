@@ -37,7 +37,8 @@ const FRAME_FOV: usize = 0x50;
 /// The title's normal gameplay field of view, vertical degrees: third person
 /// on foot (49.6 read in play).
 const TITLE_VERTICAL: f32 = 50.0;
-/// The title's first-person views, vertical degrees, measured in play.
+/// The title's other views at rest, vertical degrees, measured in play.
+const TP_VEHICLE_VERTICAL: f32 = 46.0;
 const FP_FOOT_VERTICAL: f32 = 54.0;
 const FP_VEHICLE_VERTICAL: f32 = 43.0;
 /// At and below this the title is zoomed in: not widened.
@@ -69,8 +70,30 @@ fn base_of(view: FovView) -> f32 {
     match view {
         FovView::FirstOnFoot => FP_FOOT_VERTICAL,
         FovView::FirstVehicle => FP_VEHICLE_VERTICAL,
-        FovView::ThirdOnFoot | FovView::ThirdVehicle => TITLE_VERTICAL,
+        FovView::ThirdVehicle => TP_VEHICLE_VERTICAL,
+        FovView::ThirdOnFoot => TITLE_VERTICAL,
     }
+}
+
+fn chosen(view: FovView) -> f32 {
+    f32::from_bits(CHOSEN[slot(view)].load(Ordering::Acquire))
+}
+
+/// Returns the factor wanted in `view` for the title's vertical `fov`.
+///
+/// Entering or leaving a vehicle in first person, the title blends between
+/// the two first-person views while the seat still reads as taken, so the
+/// factor follows that blend from the vehicle's choice to the on-foot one.
+fn wanted_factor(view: FovView, fov: f32) -> f32 {
+    let base = base_of(view);
+    let own = factor_of(chosen(view), base);
+    if view != FovView::FirstVehicle || fov <= FP_VEHICLE_VERTICAL {
+        return own;
+    }
+    let foot = factor_of(chosen(FovView::FirstOnFoot), FP_FOOT_VERTICAL);
+    let tan = |v: f32| (v.to_radians() / 2.0).tan();
+    let part = ((tan(fov) - tan(base)) / (tan(FP_FOOT_VERTICAL) - tan(base))).clamp(0.0, 1.0);
+    own + (foot - own) * part
 }
 
 /// The factor on the tangent of the half angle that makes the `base`
@@ -146,7 +169,7 @@ fn adjusted(fov: f32) -> f32 {
     let mut eased = EASED.lock().unwrap_or_else(PoisonError::into_inner);
     let view = current_view(eased.view);
     let base = view.map_or(TITLE_VERTICAL, base_of);
-    let wanted = view.map_or(1.0, |v| factor_of(f32::from_bits(CHOSEN[slot(v)].load(Ordering::Acquire)), base));
+    let wanted = view.map_or(1.0, |v| wanted_factor(v, fov));
     let now = Instant::now();
     let seconds = eased.at.replace(now).map_or(0.0, |was| now.duration_since(was).as_secs_f32());
     let factor = eased.step(view, wanted, seconds);
@@ -209,6 +232,24 @@ mod tests {
                 assert!((horizontal_at_16_by_9(made) - chosen).abs() < 0.01, "{view:?} {chosen}: {made}");
             }
         }
+    }
+
+    #[test]
+    fn leaving_a_vehicle_in_first_person_blends_without_overshoot() {
+        set(FovView::FirstVehicle, Some(120.0));
+        set(FovView::FirstOnFoot, Some(105.0));
+        let in_vehicle = |raw: f32| widened(raw, FP_VEHICLE_VERTICAL, wanted_factor(FovView::FirstVehicle, raw));
+        let on_foot = widened(FP_FOOT_VERTICAL, FP_FOOT_VERTICAL, wanted_factor(FovView::FirstOnFoot, FP_FOOT_VERTICAL));
+        assert!((horizontal_at_16_by_9(in_vehicle(FP_VEHICLE_VERTICAL)) - 120.0).abs() < 0.01);
+        assert!((in_vehicle(FP_FOOT_VERTICAL) - on_foot).abs() < 0.01);
+        let mut prev = in_vehicle(FP_VEHICLE_VERTICAL);
+        for step in 1..=22 {
+            let made = in_vehicle(FP_VEHICLE_VERTICAL + step as f32 * 0.5);
+            assert!(made <= prev.max(on_foot) + 1e-3, "{step}: {made}");
+            prev = made;
+        }
+        set(FovView::FirstVehicle, None);
+        set(FovView::FirstOnFoot, None);
     }
 
     #[test]
